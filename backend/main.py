@@ -5,6 +5,7 @@ from typing import Optional
 
 import boto3
 import httpx
+from botocore.config import Config
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -36,7 +37,7 @@ SessionLocal = sessionmaker(bind=engine) if engine else None
 if engine:
     Base.metadata.create_all(engine)
 
-app = FastAPI(title="Yorùbá Native Speaker API", version="0.1.0")
+app = FastAPI(title="Yorùbá Native Speaker API", version="0.1.1")
 origins = [x.strip() for x in os.getenv("CORS_ORIGINS", "").split(",") if x.strip()]
 app.add_middleware(
     CORSMiddleware, allow_origins=origins or ["https://tobbyshmurda.github.io"],
@@ -59,17 +60,20 @@ def storage_client():
         "s3", endpoint_url=os.environ["OBJECT_STORAGE_ENDPOINT"],
         aws_access_key_id=os.environ["OBJECT_STORAGE_ACCESS_KEY"],
         aws_secret_access_key=os.environ["OBJECT_STORAGE_SECRET_KEY"],
+        region_name=os.getenv("AWS_DEFAULT_REGION") or "us-east-1",
+        config=Config(s3={"addressing_style": "path"}),
     )
 
 @app.get("/health")
 def health():
-    db = "configured" if engine else "not_configured"
     return {
-        "status": "ok", "service": APP_NAME, "database": db,
+        "status": "ok", "service": APP_NAME,
+        "database": "configured" if engine else "not_configured",
+        "storage": "configured" if all(os.getenv(k) for k in ["OBJECT_STORAGE_ENDPOINT", "OBJECT_STORAGE_BUCKET", "OBJECT_STORAGE_ACCESS_KEY", "OBJECT_STORAGE_SECRET_KEY"]) else "not_configured",
         "models": {
-            "linguistics": "ready" if os.getenv("LINGUISTICS_ENGINE_URL") else "not_loaded",
-            "tts": "ready" if os.getenv("TTS_INFERENCE_URL") else "not_loaded",
-            "training": "ready" if os.getenv("TRAINING_WORKER_URL") else "not_loaded",
+            "linguistics": "connected" if os.getenv("LINGUISTICS_ENGINE_URL") else "not_loaded",
+            "tts": "connected" if os.getenv("TTS_INFERENCE_URL") else "not_loaded",
+            "training": "connected" if os.getenv("TRAINING_WORKER_URL") else "not_loaded",
         },
     }
 
@@ -98,7 +102,7 @@ async def upload_sample(
     try:
         storage_client().put_object(
             Bucket=os.environ["OBJECT_STORAGE_BUCKET"], Key=key, Body=data,
-            ContentType=audio.content_type, ServerSideEncryption="AES256",
+            ContentType=audio.content_type,
         )
     except HTTPException:
         raise
