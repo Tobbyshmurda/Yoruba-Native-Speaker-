@@ -1,6 +1,6 @@
 # Backend & model integration guide
 
-This repository is a static frontend. It is intentionally structured so a backend and trained models can be connected without redesigning the UI. The current browser-only preview does **not** perform neural training, full linguistic parsing, cloud persistence, or neural TTS.
+This repository contains a static frontend and a FastAPI backend. Supabase Auth, PostgreSQL metadata, private S3-compatible voice storage, speaker profiles, sample listing/deletion, and short-lived signed audio playback are implemented. The current service does **not** perform neural training, full linguistic parsing, forced alignment, or neural TTS until external model providers are configured.
 
 ## Architecture recommendation
 
@@ -36,8 +36,9 @@ The UI stores preview settings in localStorage. Do not use this as production se
 - `transcript`: exact Yorùbá transcript
 - `category`: sample category
 - `label`: human-readable label
+- `speaker_id`: an existing speaker profile owned by the signed-in account (optional for the default personal profile)
 
-Return a sample ID, storage key, transcript status and processing status. Then queue audio quality analysis, segmentation, forced alignment, phonetic/tonal annotation and speaker embedding extraction. Require human transcript/alignment approval before using samples for adaptation.
+The API validates the audio signature and size, stores the file privately, and returns a sample ID, transcript status and `stored_not_trained` processing status. Listing checks object existence and removes stale metadata when an object was manually deleted. Deletion removes the object before the database row. `GET /v1/voice/samples/{sample_id}/audio` returns a five-minute signed URL for authenticated playback. Uploading does not start training.
 
 ### Linguistic analysis
 `POST /v1/linguistics/analyse`
@@ -53,10 +54,16 @@ Return orthographic tokens, syllables, tone-bearing units, lexical/contextual to
 ```
 Return either `audio_url` (short-lived signed URL) or `audio_base64`, plus model/version, duration, sample rate and warnings. The frontend can play `audio_url` or `audio_base64`. Prefer signed URLs for production.
 
+## Speaker profiles
+
+- `GET /v1/speakers` lists the signed-in account's profiles and creates its default personal profile when needed.
+- `POST /v1/speakers` creates a separate profile. Required JSON: `display_name`, `speaker_type` (`mother` or `other`), and `consent_confirmed: true`.
+- Sample upload, speech generation and training-job requests must use a speaker ID owned by the signed-in account. Existing samples remain assigned to their original default profile; creating a new profile does not move them.
+
 ## Suggested additional endpoints
 
 - `POST /v1/auth/register`, `POST /v1/auth/login`, `POST /v1/auth/refresh`, `POST /v1/auth/logout`
-- `GET/POST /v1/speakers`, `GET/PATCH/DELETE /v1/speakers/{speaker_id}`
+- `GET/PATCH/DELETE /v1/speakers/{speaker_id}`
 - `GET /v1/voice/samples`, `GET /v1/voice/samples/{sample_id}`, `DELETE /v1/voice/samples/{sample_id}`
 - `POST /v1/voice/training-jobs`, `GET /v1/jobs/{job_id}`, `POST /v1/jobs/{job_id}/cancel`
 - `POST /v1/voice/alignments/{sample_id}/approve`
@@ -92,4 +99,4 @@ Represent tone separately from plain character counts. A real engine needs a lex
 
 ## Deployment split
 
-GitHub Pages serves only this frontend. Deploy the API, database, worker queue, object storage and GPU inference separately. Set frontend API base URL after the backend is live. Configure GitHub Pages source as **GitHub Actions** in repository Settings → Pages. The workflow in this repo deploys the static frontend only.
+GitHub Pages serves only the frontend. The FastAPI API runs separately on Render; Supabase provides authentication and PostgreSQL, and its S3-compatible private storage holds audio. GPU training, forced alignment, and inference still need a compatible external worker/provider. The Pages workflow is configured to publish from `backend/live-api`; Render should also track that branch.
