@@ -187,12 +187,10 @@ async def upload_sample(
     if not signatures.get(normalized_type, False):
         raise HTTPException(415, "The uploaded file content does not match its declared audio format.")
     sample_id = str(uuid.uuid4())
-    if not suffix:
-        suffix = {
-            "audio/wav": ".wav", "audio/mpeg": ".mp3", "audio/mp4": ".m4a",
-            "audio/flac": ".flac", "audio/ogg": ".ogg", "audio/webm": ".webm",
-        }[normalized_type]
-    safe_suffix = suffix if suffix in {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm"} else ".webm"
+    safe_suffix = {
+        "audio/wav": ".wav", "audio/mpeg": ".mp3", "audio/mp4": ".m4a",
+        "audio/flac": ".flac", "audio/ogg": ".ogg", "audio/webm": ".webm",
+    }[normalized_type]
     key = f"speakers/{speaker_id}/samples/{sample_id}/audio{safe_suffix}"
     try:
         storage_client().put_object(
