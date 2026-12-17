@@ -182,7 +182,7 @@ async def upload_sample(
         "audio/mp4": len(data) > 12 and data[4:8] == b"ftyp",
         "audio/flac": data.startswith(b"fLaC"),
         "audio/ogg": data.startswith(b"OggS"),
-        "audio/webm": data.startswith(b"\\x1aE\\xdf\\xa3"),
+        "audio/webm": data.startswith(b"\x1aE\xdf\xa3"),
     }
     if not signatures.get(normalized_type, False):
         raise HTTPException(415, "The uploaded file content does not match its declared audio format.")
