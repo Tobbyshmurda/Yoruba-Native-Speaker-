@@ -26,6 +26,7 @@ class VoiceSample(Base):
     __tablename__ = "voice_samples"
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     speaker_id: Mapped[str] = mapped_column(String(100), index=True)
+    owner_id: Mapped[str] = mapped_column(String(36), index=True)
     label: Mapped[str] = mapped_column(String(200))
     transcript: Mapped[str] = mapped_column(String)
     category: Mapped[str] = mapped_column(String(80))
@@ -45,12 +46,27 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 
-def require_token(authorization: Optional[str]):
-    expected = os.getenv("API_ACCESS_TOKEN", "")
-    if not expected:
-        raise HTTPException(503, "API_ACCESS_TOKEN is not configured. Ask the operator to finish secure setup.")
-    if authorization != f"Bearer {expected}":
-        raise HTTPException(401, "A valid bearer token is required.")
+async def require_user(authorization: Optional[str]) -> str:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, "Sign in to your Yorùbá Native Speaker account first.")
+    project_url = os.getenv("SUPABASE_URL", "").rstrip("/")
+    publishable_key = os.getenv("SUPABASE_PUBLISHABLE_KEY", "")
+    if not project_url or not publishable_key:
+        raise HTTPException(503, "Supabase authentication is not configured on the backend.")
+    token = authorization.split(" ", 1)[1].strip()
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.get(f"{project_url}/auth/v1/user", headers={"apikey": publishable_key, "Authorization": f"Bearer {token}"})
+    except httpx.HTTPError:
+        raise HTTPException(503, "Supabase authentication could not be reached.")
+    if response.status_code in (401, 403):
+        raise HTTPException(401, "Your session is invalid or expired. Please sign in again.")
+    if response.status_code != 200:
+        raise HTTPException(502, "Supabase could not verify this account.")
+    user_id = response.json().get("id")
+    if not user_id:
+        raise HTTPException(401, "Supabase did not return a verified account.")
+    return str(user_id)
 
 def storage_client():
     required = ["OBJECT_STORAGE_ENDPOINT", "OBJECT_STORAGE_BUCKET", "OBJECT_STORAGE_ACCESS_KEY", "OBJECT_STORAGE_SECRET_KEY"]
@@ -83,10 +99,10 @@ async def upload_sample(
     transcript: str = Form(...),
     category: str = Form("training"),
     label: str = Form("Voice sample"),
-    speaker_id: str = Form(...),
     authorization: Optional[str] = Header(default=None),
 ):
-    require_token(authorization)
+    owner_id = await require_user(authorization)
+    speaker_id = f"speaker_{owner_id}"
     if not SessionLocal:
         raise HTTPException(503, "Database is not configured.")
     if not transcript.strip() or not speaker_id.strip():
@@ -110,7 +126,7 @@ async def upload_sample(
         raise HTTPException(502, "Private audio storage upload failed.")
     with SessionLocal() as db:
         db.add(VoiceSample(
-            id=sample_id, speaker_id=speaker_id, label=label[:200],
+            id=sample_id, speaker_id=speaker_id, owner_id=owner_id, label=label[:200],
             transcript=transcript, category=category[:80], storage_key=key,
             created_at=datetime.now(timezone.utc),
         ))
@@ -125,7 +141,7 @@ class AnalysisRequest(BaseModel):
 
 @app.post("/v1/linguistics/analyse")
 async def analyse(payload: AnalysisRequest, authorization: Optional[str] = Header(default=None)):
-    require_token(authorization)
+    await require_user(authorization)
     endpoint = os.getenv("LINGUISTICS_ENGINE_URL")
     if not endpoint:
         raise HTTPException(503, "Yorùbá linguistic analysis engine is not connected.")
@@ -136,7 +152,7 @@ async def analyse(payload: AnalysisRequest, authorization: Optional[str] = Heade
 
 class SpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=12000)
-    speaker_id: str
+    speaker_id: Optional[str] = None
     model: str = "yoruba-speaker-tts"
     style: str = "natural"
     format: str = "wav"
@@ -144,18 +160,23 @@ class SpeechRequest(BaseModel):
 
 @app.post("/v1/speech/generate")
 async def generate(payload: SpeechRequest, authorization: Optional[str] = Header(default=None)):
-    require_token(authorization)
+    owner_id = await require_user(authorization)
     endpoint = os.getenv("TTS_INFERENCE_URL")
     if not endpoint:
         raise HTTPException(503, "No trained Yorùbá speaker model is connected yet.")
     async with httpx.AsyncClient(timeout=300) as client:
-        response = await client.post(endpoint, json=payload.model_dump(), headers={"Authorization": f"Bearer {os.getenv('TTS_INFERENCE_TOKEN', '')}"})
+        request_data = payload.model_dump(exclude={"speaker_id"})
+        request_data["speaker_id"] = f"speaker_{owner_id}"
+        response = await client.post(endpoint, json=request_data, headers={"Authorization": f"Bearer {os.getenv('TTS_INFERENCE_TOKEN', '')}"})
         response.raise_for_status()
         return response.json()
 
 @app.post("/v1/voice/training-jobs")
 async def create_training_job(payload: dict, authorization: Optional[str] = Header(default=None)):
-    require_token(authorization)
+    owner_id = await require_user(authorization)
+    payload = dict(payload)
+    payload["speaker_id"] = f"speaker_{owner_id}"
+    payload["owner_id"] = owner_id
     endpoint = os.getenv("TRAINING_WORKER_URL")
     if not endpoint:
         raise HTTPException(503, "GPU training worker is not connected. No training has been started.")
