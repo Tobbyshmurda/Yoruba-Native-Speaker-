@@ -107,18 +107,42 @@ async def upload_sample(
         raise HTTPException(503, "Database is not configured.")
     if not transcript.strip() or not speaker_id.strip():
         raise HTTPException(422, "An exact transcript and speaker ID are required.")
-    if audio.content_type not in {"audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4", "audio/flac", "audio/ogg", "audio/webm"}:
-        raise HTTPException(415, "Unsupported audio type. Upload WAV, MP3, M4A, FLAC, OGG or WebM.")
+    # Browsers may append codec parameters (for example, audio/webm;codecs=opus)
+    # or report vendor-specific aliases for otherwise supported audio formats.
+    raw_type = (audio.content_type or "").lower().split(";", 1)[0].strip()
+    filename = audio.filename or "voice-sample"
+    extension_type = {
+        ".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
+        ".mp4": "audio/mp4", ".flac": "audio/flac", ".ogg": "audio/ogg",
+        ".opus": "audio/ogg", ".webm": "audio/webm",
+    }
+    suffix = os.path.splitext(filename.lower())[1]
+    aliases = {
+        "audio/x-wav": "audio/wav", "audio/wave": "audio/wav",
+        "audio/x-m4a": "audio/mp4", "audio/m4a": "audio/mp4",
+        "audio/x-flac": "audio/flac", "audio/x-ogg": "audio/ogg",
+        "audio/mp3": "audio/mpeg",
+    }
+    normalized_type = aliases.get(raw_type, raw_type)
+    if normalized_type not in {"audio/wav", "audio/mpeg", "audio/mp4", "audio/flac", "audio/ogg", "audio/webm"}:
+        normalized_type = extension_type.get(suffix, "")
+    if not normalized_type:
+        raise HTTPException(415, "Unsupported audio type. Please choose WAV, MP3, M4A, FLAC, OGG or WebM.")
     data = await audio.read()
     max_bytes = int(os.getenv("MAX_AUDIO_BYTES", "52428800"))
     if not data or len(data) > max_bytes:
         raise HTTPException(413, "Audio is empty or exceeds the upload size limit.")
     sample_id = str(uuid.uuid4())
-    key = f"speakers/{speaker_id}/samples/{sample_id}/{audio.filename or 'audio'}"
+    if not suffix:
+        suffix = {
+            "audio/wav": ".wav", "audio/mpeg": ".mp3", "audio/mp4": ".m4a",
+            "audio/flac": ".flac", "audio/ogg": ".ogg", "audio/webm": ".webm",
+        }[normalized_type]
+    key = f"speakers/{speaker_id}/samples/{sample_id}/{filename}{suffix if not os.path.splitext(filename)[1] else ''}"
     try:
         storage_client().put_object(
             Bucket=os.environ["OBJECT_STORAGE_BUCKET"], Key=key, Body=data,
-            ContentType=audio.content_type,
+            ContentType=normalized_type,
         )
     except HTTPException:
         raise
