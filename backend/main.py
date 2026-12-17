@@ -7,6 +7,7 @@ from typing import Optional
 import boto3
 import httpx
 from botocore.config import Config
+from botocore.exceptions import ClientError
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -173,11 +174,25 @@ async def list_voice_samples(authorization: Optional[str] = Header(default=None)
         raise HTTPException(503, "Database is not configured.")
     with SessionLocal() as db:
         rows = db.query(VoiceSample).filter(VoiceSample.owner_id == owner_id).order_by(VoiceSample.created_at.desc()).all()
-        return {"samples": [
-            {"sample_id": row.id, "label": row.label, "transcript": row.transcript,
-             "category": row.category, "created_at": row.created_at.isoformat()}
-            for row in rows
-        ]}
+        samples = []
+        for row in rows:
+            try:
+                storage_client().head_object(Bucket=os.environ["OBJECT_STORAGE_BUCKET"], Key=row.storage_key)
+            except ClientError as exc:
+                code = str(exc.response.get("Error", {}).get("Code", ""))
+                status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                if code in {"404", "NoSuchKey", "NotFound"} or status == 404:
+                    # The object was removed directly from the storage dashboard.
+                    db.delete(row)
+                    continue
+                logger.exception("Could not verify private audio object for sample_id=%s", row.id)
+                raise HTTPException(502, "Could not verify private voice storage. Please try again.")
+            samples.append(
+                {"sample_id": row.id, "label": row.label, "transcript": row.transcript,
+                 "category": row.category, "created_at": row.created_at.isoformat()}
+            )
+        db.commit()
+        return {"samples": samples}
 
 @app.delete("/v1/voice/samples/{sample_id}")
 async def delete_voice_sample(sample_id: str, authorization: Optional[str] = Header(default=None)):
