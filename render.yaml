@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: yoruba-native-speaker-api
+    runtime: docker
+    plan: free
+    region: ohio
+    dockerContext: .
+    dockerfilePath: ./backend/Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: CORS_ORIGINS
+        value: https://tobbyshmurda.github.io
+      - key: MAX_AUDIO_BYTES
+        value: "52428800"
