@@ -1,3 +1,4 @@
+import logging
 import os
 import uuid
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ from sqlalchemy import DateTime, String, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 APP_NAME = "yoruba-native-speaker"
+logger = logging.getLogger("yoruba-native-speaker")
 DATABASE_URL = os.getenv("DATABASE_URL", "")
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
@@ -146,8 +148,15 @@ async def upload_sample(
         )
     except HTTPException:
         raise
-    except Exception:
-        raise HTTPException(502, "Private audio storage upload failed.")
+    except Exception as exc:
+        # Keep credentials out of the response; record the provider error in Render logs.
+        logger.exception(
+            "Private audio storage upload failed: error_type=%s content_type=%s bucket_configured=%s endpoint_configured=%s",
+            type(exc).__name__, normalized_type,
+            bool(os.getenv("OBJECT_STORAGE_BUCKET")),
+            bool(os.getenv("OBJECT_STORAGE_ENDPOINT")),
+        )
+        raise HTTPException(502, "Private audio storage upload failed. Check the backend logs for the storage provider error.")
     with SessionLocal() as db:
         db.add(VoiceSample(
             id=sample_id, speaker_id=speaker_id, owner_id=owner_id, label=label[:200],
