@@ -8,11 +8,68 @@ $$('[data-page]').forEach(b=>b.onclick=()=>go(b.dataset.page));$$('[data-go]').f
 function apiBase(){return (store.cfg().base||'https://yoruba-native-speaker.onrender.com').replace(/\/$/,'')}
 async function authHeaders(){const {data}=await authClient.auth.getSession();return data.session?{'Authorization':'Bearer '+data.session.access_token}:{}}
 async function api(path,options={}){const base=apiBase(),headers=await authHeaders();const res=await fetch(base+path,{...options,headers:{...headers,...(options.headers||{})}});if(!res.ok){let detail='';try{const body=await res.json();detail=body.detail||''}catch{}throw Error('Backend returned '+res.status+(detail?': '+detail:''))}const type=res.headers.get('content-type')||'';return type.includes('application/json')?res.json():res}
-async function refreshAuthUI(){const {data}=await authClient.auth.getSession(),session=data.session;$('#auth-status').textContent=session?'Signed in: '+session.user.email:'Signed out';$('#auth-signin').hidden=!!session;$('#auth-signup').hidden=!!session;$('#auth-signout').hidden=!session;$('#auth-message').textContent=session?'Your account is authenticated. Voice uploads will be stored under your private speaker profile.':'Create an account with your email. Confirm the email link before signing in.'}
-$('#auth-signup').onclick=async()=>{const email=$('#auth-email').value.trim(),password=$('#auth-password').value;if(!email||password.length<8)return toast('Enter a valid email and a password of at least 8 characters.');$('#auth-message').textContent='Creating your account…';const {data,error}=await authClient.auth.signUp({email,password,options:{emailRedirectTo:window.location.origin+window.location.pathname}});if(error){$('#auth-message').textContent=error.message;return toast(error.message)}$('#auth-message').textContent=data.session?'Account created and signed in.':'Account created. Check your email and click the confirmation link before signing in.';await refreshAuthUI()}
-$('#auth-signin').onclick=async()=>{const email=$('#auth-email').value.trim(),password=$('#auth-password').value;if(!email||!password)return toast('Enter your email and password.');$('#auth-message').textContent='Signing in…';const {error}=await authClient.auth.signInWithPassword({email,password});if(error){$('#auth-message').textContent=error.message;return toast(error.message)}await refreshAuthUI();toast('Signed in securely.')}
-$('#auth-signout').onclick=async()=>{const {error}=await authClient.auth.signOut();if(error)return toast(error.message);await refreshAuthUI();toast('Signed out.')}
-authClient.auth.onAuthStateChange(()=>{refreshAuthUI()});refreshAuthUI();
+function paintAuthUI(session){
+  $('#auth-status').textContent=session?'Signed in: '+session.user.email:'Signed out';
+  $('#auth-signin').hidden=!!session;
+  $('#auth-signup').hidden=!!session;
+  $('#auth-signout').hidden=!session;
+  if(session) $('#auth-message').textContent='Your account is authenticated. Voice uploads will be stored under your private speaker profile.';
+}
+async function refreshAuthUI(){
+  try{
+    const {data,error}=await authClient.auth.getSession();
+    if(error) throw error;
+    paintAuthUI(data.session);
+  }catch(error){
+    paintAuthUI(null);
+    $('#auth-message').textContent='Could not check your sign-in session: '+(error.message||String(error));
+  }
+}
+async function runAuthAction(button, action){
+  const oldText=button.textContent;
+  button.disabled=true;
+  button.textContent='Please wait…';
+  $('#auth-message').textContent='Contacting the secure account service…';
+  try{ await action(); }
+  catch(error){
+    const message=error?.message||String(error);
+    $('#auth-message').textContent='Account request failed: '+message;
+    toast(message);
+  }finally{
+    button.disabled=false;
+    button.textContent=oldText;
+  }
+}
+$('#auth-signup').addEventListener('click',()=>{
+  runAuthAction($('#auth-signup'),async()=>{
+    const email=$('#auth-email').value.trim(),password=$('#auth-password').value;
+    if(!email||password.length<8) throw Error('Enter a valid email and a password of at least 8 characters.');
+    const {data,error}=await authClient.auth.signUp({email,password,options:{emailRedirectTo:window.location.origin+window.location.pathname}});
+    if(error) throw error;
+    $('#auth-message').textContent=data.session?'Account created and signed in.':'Account created. Check your email and click the confirmation link before signing in.';
+    await refreshAuthUI();
+  });
+});
+$('#auth-signin').addEventListener('click',()=>{
+  runAuthAction($('#auth-signin'),async()=>{
+    const email=$('#auth-email').value.trim(),password=$('#auth-password').value;
+    if(!email||!password) throw Error('Enter your email and password.');
+    const {error}=await authClient.auth.signInWithPassword({email,password});
+    if(error) throw error;
+    await refreshAuthUI();
+    toast('Signed in securely.');
+  });
+});
+$('#auth-signout').addEventListener('click',()=>{
+  runAuthAction($('#auth-signout'),async()=>{
+    const {error}=await authClient.auth.signOut();
+    if(error) throw error;
+    await refreshAuthUI();
+    toast('Signed out.');
+  });
+});
+authClient.auth.onAuthStateChange((_event,session)=>{paintAuthUI(session);});
+refreshAuthUI();
 $('#sample-reader').onclick=()=>$('#reader-text').value='Ẹ káàárọ̀! Orúkọ mi ni Tobbyshmurda. Mo fẹ́ kí Yorùbá wa máa gbé, kí àwọn ìran tó ń bọ̀ sì lè sọ ọ́ dáadáa. Èdè wa jẹ́ ìṣúra wa.';
 $('#speed').oninput=e=>$('#speed-value').textContent=Number(e.target.value).toFixed(2)+'×';
 function browserSpeak(text){if(!('speechSynthesis'in window))throw Error('This browser does not support speech playback.');speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(text);u.lang='yo-NG';u.rate=Number($('#speed').value);u.onstart=()=>$('#reader-status').textContent='Browser playback in progress. This voice may not be trained for Yorùbá.';u.onend=()=>$('#reader-status').textContent='Playback finished. Tone accuracy depends on your installed voice.';speechSynthesis.speak(u)}
