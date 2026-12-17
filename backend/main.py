@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import DateTime, String, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 APP_NAME = "yoruba-native-speaker"
 logger = logging.getLogger("yoruba-native-speaker")
@@ -309,15 +310,11 @@ async def list_speakers(authorization: Optional[str] = Header(default=None)):
         raise HTTPException(503, "Database is not configured.")
     with SessionLocal() as db:
         default_id = f"speaker_{owner_id}"
-        default_profile = db.query(SpeakerProfile).filter(
-            SpeakerProfile.speaker_id == default_id, SpeakerProfile.owner_id == owner_id
-        ).first()
-        if not default_profile:
-            db.add(SpeakerProfile(
-                speaker_id=default_id, owner_id=owner_id, display_name="My voice",
-                speaker_type="self", consent_confirmed=True, created_at=datetime.now(timezone.utc)
-            ))
-            db.commit()
+        db.execute(pg_insert(SpeakerProfile).values(
+            speaker_id=default_id, owner_id=owner_id, display_name="My voice",
+            speaker_type="self", consent_confirmed=True, created_at=datetime.now(timezone.utc)
+        ).on_conflict_do_nothing(index_elements=["speaker_id"]))
+        db.commit()
         profiles = db.query(SpeakerProfile).filter(
             SpeakerProfile.owner_id == owner_id
         ).order_by(SpeakerProfile.created_at.asc()).all()
