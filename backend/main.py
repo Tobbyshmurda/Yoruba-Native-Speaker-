@@ -36,6 +36,15 @@ class VoiceSample(Base):
     storage_key: Mapped[str] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
+class SpeakerProfile(Base):
+    __tablename__ = "speaker_profiles"
+    speaker_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    owner_id: Mapped[str] = mapped_column(String(36), index=True)
+    display_name: Mapped[str] = mapped_column(String(120))
+    speaker_type: Mapped[str] = mapped_column(String(20))
+    consent_confirmed: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
 engine = create_engine(DATABASE_URL, pool_pre_ping=True) if DATABASE_URL else None
 SessionLocal = sessionmaker(bind=engine) if engine else None
 if engine:
@@ -85,16 +94,32 @@ def storage_client():
 
 @app.get("/health")
 def health():
-    return {
-        "status": "ok", "service": APP_NAME,
-        "database": "configured" if engine else "not_configured",
-        "storage": "configured" if all(os.getenv(k) for k in ["OBJECT_STORAGE_ENDPOINT", "OBJECT_STORAGE_BUCKET", "OBJECT_STORAGE_ACCESS_KEY", "OBJECT_STORAGE_SECRET_KEY"]) else "not_configured",
-        "models": {
-            "linguistics": "connected" if os.getenv("LINGUISTICS_ENGINE_URL") else "not_loaded",
-            "tts": "connected" if os.getenv("TTS_INFERENCE_URL") else "not_loaded",
-            "training": "connected" if os.getenv("TRAINING_WORKER_URL") else "not_loaded",
-        },
+    database_status = "not_configured"
+    if engine:
+        try:
+            with engine.connect() as connection:
+                connection.exec_driver_sql("SELECT 1")
+            database_status = "healthy"
+        except Exception:
+            logger.exception("Database health check failed")
+            database_status = "unavailable"
+    storage_status = "not_configured"
+    storage_vars = ["OBJECT_STORAGE_ENDPOINT", "OBJECT_STORAGE_BUCKET", "OBJECT_STORAGE_ACCESS_KEY", "OBJECT_STORAGE_SECRET_KEY"]
+    if all(os.getenv(k) for k in storage_vars):
+        try:
+            storage_client().head_bucket(Bucket=os.environ["OBJECT_STORAGE_BUCKET"])
+            storage_status = "healthy"
+        except Exception:
+            logger.exception("Object storage health check failed")
+            storage_status = "unavailable"
+    models = {
+        "linguistics": "configured" if os.getenv("LINGUISTICS_ENGINE_URL") else "not_connected",
+        "tts": "configured" if os.getenv("TTS_INFERENCE_URL") else "not_connected",
+        "training": "configured" if os.getenv("TRAINING_WORKER_URL") else "not_connected",
     }
+    ready = database_status == "healthy" and storage_status == "healthy"
+    return {"status": "ok" if ready else "degraded", "service": APP_NAME,
+            "database": database_status, "storage": storage_status, "models": models}
 
 @app.post("/v1/voice/samples")
 async def upload_sample(
@@ -102,14 +127,21 @@ async def upload_sample(
     transcript: str = Form(...),
     category: str = Form("training"),
     label: str = Form("Voice sample"),
+    speaker_id: Optional[str] = Form(default=None),
     authorization: Optional[str] = Header(default=None),
 ):
     owner_id = await require_user(authorization)
-    speaker_id = f"speaker_{owner_id}"
+    speaker_id = speaker_id or f"speaker_{owner_id}"
     if not SessionLocal:
         raise HTTPException(503, "Database is not configured.")
     if not transcript.strip() or not speaker_id.strip():
         raise HTTPException(422, "An exact transcript and speaker ID are required.")
+    with SessionLocal() as db:
+        profile = db.query(SpeakerProfile).filter(
+            SpeakerProfile.speaker_id == speaker_id, SpeakerProfile.owner_id == owner_id
+        ).first()
+        if not profile:
+            raise HTTPException(404, "Speaker profile not found for this account.")
     # Browsers may append codec parameters (for example, audio/webm;codecs=opus)
     # or report vendor-specific aliases for otherwise supported audio formats.
     raw_type = (audio.content_type or "").lower().split(";", 1)[0].strip()
@@ -141,7 +173,8 @@ async def upload_sample(
             "audio/wav": ".wav", "audio/mpeg": ".mp3", "audio/mp4": ".m4a",
             "audio/flac": ".flac", "audio/ogg": ".ogg", "audio/webm": ".webm",
         }[normalized_type]
-    key = f"speakers/{speaker_id}/samples/{sample_id}/{filename}{suffix if not os.path.splitext(filename)[1] else ''}"
+    safe_suffix = suffix if suffix in {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm"} else ".webm"
+    key = f"speakers/{speaker_id}/samples/{sample_id}/audio{safe_suffix}"
     try:
         storage_client().put_object(
             Bucket=os.environ["OBJECT_STORAGE_BUCKET"], Key=key, Body=data,
@@ -158,22 +191,33 @@ async def upload_sample(
             bool(os.getenv("OBJECT_STORAGE_ENDPOINT")),
         )
         raise HTTPException(502, "Private audio storage upload failed. Check the backend logs for the storage provider error.")
-    with SessionLocal() as db:
-        db.add(VoiceSample(
-            id=sample_id, speaker_id=speaker_id, owner_id=owner_id, label=label[:200],
-            transcript=transcript, category=category[:80], storage_key=key,
-            created_at=datetime.now(timezone.utc),
-        ))
-        db.commit()
+    try:
+        with SessionLocal() as db:
+            db.add(VoiceSample(
+                id=sample_id, speaker_id=speaker_id, owner_id=owner_id, label=label[:200],
+                transcript=transcript, category=category[:80], storage_key=key,
+                created_at=datetime.now(timezone.utc),
+            ))
+            db.commit()
+    except Exception:
+        logger.exception("Voice sample metadata insert failed; removing uploaded object")
+        try:
+            storage_client().delete_object(Bucket=os.environ["OBJECT_STORAGE_BUCKET"], Key=key)
+        except Exception:
+            logger.exception("Could not roll back orphaned audio object for sample_id=%s", sample_id)
+        raise HTTPException(500, "The audio was uploaded but its record could not be saved. Please retry.")
     return {"sample_id": sample_id, "storage_key": key, "transcript_status": "awaiting_human_verification", "processing_status": "stored_not_trained"}
 
 @app.get("/v1/voice/samples")
-async def list_voice_samples(authorization: Optional[str] = Header(default=None)):
+async def list_voice_samples(speaker_id: Optional[str] = None, authorization: Optional[str] = Header(default=None)):
     owner_id = await require_user(authorization)
     if not SessionLocal:
         raise HTTPException(503, "Database is not configured.")
     with SessionLocal() as db:
-        rows = db.query(VoiceSample).filter(VoiceSample.owner_id == owner_id).order_by(VoiceSample.created_at.desc()).all()
+        query = db.query(VoiceSample).filter(VoiceSample.owner_id == owner_id)
+        if speaker_id:
+            query = query.filter(VoiceSample.speaker_id == speaker_id)
+        rows = query.order_by(VoiceSample.created_at.desc()).all()
         samples = []
         for row in rows:
             try:
@@ -194,6 +238,28 @@ async def list_voice_samples(authorization: Optional[str] = Header(default=None)
         db.commit()
         return {"samples": samples}
 
+@app.get("/v1/voice/samples/{sample_id}/audio")
+async def get_voice_sample_audio(sample_id: str, authorization: Optional[str] = Header(default=None)):
+    owner_id = await require_user(authorization)
+    if not SessionLocal:
+        raise HTTPException(503, "Database is not configured.")
+    with SessionLocal() as db:
+        row = db.query(VoiceSample).filter(
+            VoiceSample.id == sample_id, VoiceSample.owner_id == owner_id
+        ).first()
+        if not row:
+            raise HTTPException(404, "Voice sample was not found.")
+        try:
+            url = storage_client().generate_presigned_url(
+                "get_object",
+                Params={"Bucket": os.environ["OBJECT_STORAGE_BUCKET"], "Key": row.storage_key},
+                ExpiresIn=300,
+            )
+        except Exception:
+            logger.exception("Could not create private audio URL for sample_id=%s", sample_id)
+            raise HTTPException(502, "Could not prepare private audio playback.")
+        return {"audio_url": url, "expires_in": 300}
+
 @app.delete("/v1/voice/samples/{sample_id}")
 async def delete_voice_sample(sample_id: str, authorization: Optional[str] = Header(default=None)):
     owner_id = await require_user(authorization)
@@ -213,6 +279,55 @@ async def delete_voice_sample(sample_id: str, authorization: Optional[str] = Hea
         db.delete(row)
         db.commit()
     return {"status": "deleted", "sample_id": sample_id}
+
+class SpeakerCreateRequest(BaseModel):
+    display_name: str = Field(min_length=1, max_length=120)
+    speaker_type: str = Field(pattern="^(self|mother|other)$")
+    consent_confirmed: bool
+
+@app.get("/v1/speakers")
+async def list_speakers(authorization: Optional[str] = Header(default=None)):
+    owner_id = await require_user(authorization)
+    if not SessionLocal:
+        raise HTTPException(503, "Database is not configured.")
+    with SessionLocal() as db:
+        default_id = f"speaker_{owner_id}"
+        default_profile = db.query(SpeakerProfile).filter(
+            SpeakerProfile.speaker_id == default_id, SpeakerProfile.owner_id == owner_id
+        ).first()
+        if not default_profile:
+            db.add(SpeakerProfile(
+                speaker_id=default_id, owner_id=owner_id, display_name="My voice",
+                speaker_type="self", consent_confirmed=True, created_at=datetime.now(timezone.utc)
+            ))
+            db.commit()
+        profiles = db.query(SpeakerProfile).filter(
+            SpeakerProfile.owner_id == owner_id
+        ).order_by(SpeakerProfile.created_at.asc()).all()
+        return {"speakers": [
+            {"speaker_id": p.speaker_id, "display_name": p.display_name,
+             "speaker_type": p.speaker_type, "consent_confirmed": p.consent_confirmed}
+            for p in profiles
+        ]}
+
+@app.post("/v1/speakers")
+async def create_speaker(payload: SpeakerCreateRequest, authorization: Optional[str] = Header(default=None)):
+    owner_id = await require_user(authorization)
+    if not payload.consent_confirmed:
+        raise HTTPException(422, "Confirm that the speaker has expressly consented before creating this profile.")
+    if payload.speaker_type == "self" and payload.display_name.strip().lower() not in {"my voice", "my own voice"}:
+        raise HTTPException(422, "Use the existing personal voice profile for your own voice.")
+    if not SessionLocal:
+        raise HTTPException(503, "Database is not configured.")
+    speaker_id = f"speaker_{uuid.uuid4()}"
+    with SessionLocal() as db:
+        db.add(SpeakerProfile(
+            speaker_id=speaker_id, owner_id=owner_id, display_name=payload.display_name.strip(),
+            speaker_type=payload.speaker_type, consent_confirmed=True, created_at=datetime.now(timezone.utc)
+        ))
+        db.commit()
+    return {"speaker_id": speaker_id, "display_name": payload.display_name.strip(),
+            "speaker_type": payload.speaker_type, "consent_confirmed": True}
 
 class AnalysisRequest(BaseModel):
     text: str = Field(min_length=1, max_length=12000)
@@ -245,18 +360,45 @@ async def generate(payload: SpeechRequest, authorization: Optional[str] = Header
     endpoint = os.getenv("TTS_INFERENCE_URL")
     if not endpoint:
         raise HTTPException(503, "No trained Yorùbá speaker model is connected yet.")
-    async with httpx.AsyncClient(timeout=300) as client:
-        request_data = payload.model_dump(exclude={"speaker_id"})
-        request_data["speaker_id"] = f"speaker_{owner_id}"
-        response = await client.post(endpoint, json=request_data, headers={"Authorization": f"Bearer {os.getenv('TTS_INFERENCE_TOKEN', '')}"})
-        response.raise_for_status()
-        return response.json()
+    selected_speaker = payload.speaker_id or f"speaker_{owner_id}"
+    if not SessionLocal:
+        raise HTTPException(503, "Database is not configured.")
+    with SessionLocal() as db:
+        profile = db.query(SpeakerProfile).filter(
+            SpeakerProfile.speaker_id == selected_speaker, SpeakerProfile.owner_id == owner_id
+        ).first()
+        if not profile:
+            raise HTTPException(404, "Speaker profile not found for this account.")
+    try:
+        async with httpx.AsyncClient(timeout=300) as client:
+            request_data = payload.model_dump()
+            request_data["speaker_id"] = selected_speaker
+            response = await client.post(endpoint, json=request_data, headers={"Authorization": f"Bearer {os.getenv('TTS_INFERENCE_TOKEN', '')}"})
+            response.raise_for_status()
+            return response.json()
+    except httpx.TimeoutException:
+        raise HTTPException(504, "Speech synthesis provider timed out.")
+    except httpx.HTTPStatusError as exc:
+        logger.error("Speech provider returned HTTP %s", exc.response.status_code)
+        raise HTTPException(502, "Speech synthesis provider rejected the request.")
+    except httpx.HTTPError:
+        logger.exception("Speech synthesis provider is unreachable")
+        raise HTTPException(502, "Speech synthesis provider is unavailable.")
 
 @app.post("/v1/voice/training-jobs")
 async def create_training_job(payload: dict, authorization: Optional[str] = Header(default=None)):
     owner_id = await require_user(authorization)
     payload = dict(payload)
-    payload["speaker_id"] = f"speaker_{owner_id}"
+    selected_speaker = payload.get("speaker_id") or f"speaker_{owner_id}"
+    if not SessionLocal:
+        raise HTTPException(503, "Database is not configured.")
+    with SessionLocal() as db:
+        profile = db.query(SpeakerProfile).filter(
+            SpeakerProfile.speaker_id == selected_speaker, SpeakerProfile.owner_id == owner_id
+        ).first()
+        if not profile:
+            raise HTTPException(404, "Speaker profile not found for this account.")
+    payload["speaker_id"] = selected_speaker
     payload["owner_id"] = owner_id
     endpoint = os.getenv("TRAINING_WORKER_URL")
     if not endpoint:
