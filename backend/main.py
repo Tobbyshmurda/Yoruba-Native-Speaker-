@@ -140,6 +140,13 @@ async def upload_sample(
         profile = db.query(SpeakerProfile).filter(
             SpeakerProfile.speaker_id == speaker_id, SpeakerProfile.owner_id == owner_id
         ).first()
+        if not profile and speaker_id == f"speaker_{owner_id}":
+            profile = SpeakerProfile(
+                speaker_id=speaker_id, owner_id=owner_id, display_name="My voice",
+                speaker_type="self", consent_confirmed=True, created_at=datetime.now(timezone.utc)
+            )
+            db.add(profile)
+            db.commit()
         if not profile:
             raise HTTPException(404, "Speaker profile not found for this account.")
     # Browsers may append codec parameters (for example, audio/webm;codecs=opus)
@@ -163,10 +170,22 @@ async def upload_sample(
         normalized_type = extension_type.get(suffix, "")
     if not normalized_type:
         raise HTTPException(415, "Unsupported audio type. Please choose WAV, MP3, M4A, FLAC, OGG or WebM.")
-    data = await audio.read()
     max_bytes = int(os.getenv("MAX_AUDIO_BYTES", "52428800"))
-    if not data or len(data) > max_bytes:
-        raise HTTPException(413, "Audio is empty or exceeds the upload size limit.")
+    data = await audio.read(max_bytes + 1)
+    if not data:
+        raise HTTPException(422, "The selected audio file is empty.")
+    if len(data) > max_bytes:
+        raise HTTPException(413, "Audio exceeds the upload size limit.")
+    signatures = {
+        "audio/wav": data.startswith(b"RIFF") and data[8:12] == b"WAVE",
+        "audio/mpeg": data.startswith(b"ID3") or (len(data) > 1 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0),
+        "audio/mp4": len(data) > 12 and data[4:8] == b"ftyp",
+        "audio/flac": data.startswith(b"fLaC"),
+        "audio/ogg": data.startswith(b"OggS"),
+        "audio/webm": data.startswith(b"\\x1aE\\xdf\\xa3"),
+    }
+    if not signatures.get(normalized_type, False):
+        raise HTTPException(415, "The uploaded file content does not match its declared audio format.")
     sample_id = str(uuid.uuid4())
     if not suffix:
         suffix = {
