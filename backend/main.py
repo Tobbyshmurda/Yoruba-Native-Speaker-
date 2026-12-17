@@ -166,6 +166,39 @@ async def upload_sample(
         db.commit()
     return {"sample_id": sample_id, "storage_key": key, "transcript_status": "awaiting_human_verification", "processing_status": "stored_not_trained"}
 
+@app.get("/v1/voice/samples")
+async def list_voice_samples(authorization: Optional[str] = Header(default=None)):
+    owner_id = await require_user(authorization)
+    if not SessionLocal:
+        raise HTTPException(503, "Database is not configured.")
+    with SessionLocal() as db:
+        rows = db.query(VoiceSample).filter(VoiceSample.owner_id == owner_id).order_by(VoiceSample.created_at.desc()).all()
+        return {"samples": [
+            {"sample_id": row.id, "label": row.label, "transcript": row.transcript,
+             "category": row.category, "created_at": row.created_at.isoformat()}
+            for row in rows
+        ]}
+
+@app.delete("/v1/voice/samples/{sample_id}")
+async def delete_voice_sample(sample_id: str, authorization: Optional[str] = Header(default=None)):
+    owner_id = await require_user(authorization)
+    if not SessionLocal:
+        raise HTTPException(503, "Database is not configured.")
+    with SessionLocal() as db:
+        row = db.query(VoiceSample).filter(
+            VoiceSample.id == sample_id, VoiceSample.owner_id == owner_id
+        ).first()
+        if not row:
+            raise HTTPException(404, "Voice sample was not found.")
+        try:
+            storage_client().delete_object(Bucket=os.environ["OBJECT_STORAGE_BUCKET"], Key=row.storage_key)
+        except Exception:
+            logger.exception("Private audio storage deletion failed for sample_id=%s", sample_id)
+            raise HTTPException(502, "Could not delete the private audio file. The sample record was not removed.")
+        db.delete(row)
+        db.commit()
+    return {"status": "deleted", "sample_id": sample_id}
+
 class AnalysisRequest(BaseModel):
     text: str = Field(min_length=1, max_length=12000)
     include_phonetics: bool = True
