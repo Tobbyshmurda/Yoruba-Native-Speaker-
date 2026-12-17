@@ -341,10 +341,19 @@ async def analyse(payload: AnalysisRequest, authorization: Optional[str] = Heade
     endpoint = os.getenv("LINGUISTICS_ENGINE_URL")
     if not endpoint:
         raise HTTPException(503, "Yorùbá linguistic analysis engine is not connected.")
-    async with httpx.AsyncClient(timeout=90) as client:
-        response = await client.post(endpoint, json=payload.model_dump())
-        response.raise_for_status()
-        return response.json()
+    try:
+        async with httpx.AsyncClient(timeout=90) as client:
+            response = await client.post(endpoint, json=payload.model_dump())
+            response.raise_for_status()
+            return response.json()
+    except httpx.TimeoutException:
+        raise HTTPException(504, "Yorùbá linguistic engine timed out.")
+    except httpx.HTTPStatusError as exc:
+        logger.error("Linguistic provider returned HTTP %s", exc.response.status_code)
+        raise HTTPException(502, "Yorùbá linguistic engine rejected the request.")
+    except httpx.HTTPError:
+        logger.exception("Yorùbá linguistic engine is unreachable")
+        raise HTTPException(502, "Yorùbá linguistic engine is unavailable.")
 
 class SpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=12000)
@@ -403,7 +412,16 @@ async def create_training_job(payload: dict, authorization: Optional[str] = Head
     endpoint = os.getenv("TRAINING_WORKER_URL")
     if not endpoint:
         raise HTTPException(503, "GPU training worker is not connected. No training has been started.")
-    async with httpx.AsyncClient(timeout=60) as client:
-        response = await client.post(endpoint, json=payload, headers={"Authorization": f"Bearer {os.getenv('TRAINING_WORKER_TOKEN', '')}"})
-        response.raise_for_status()
-        return response.json()
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.post(endpoint, json=payload, headers={"Authorization": f"Bearer {os.getenv('TRAINING_WORKER_TOKEN', '')}"})
+            response.raise_for_status()
+            return response.json()
+    except httpx.TimeoutException:
+        raise HTTPException(504, "The training worker timed out.")
+    except httpx.HTTPStatusError as exc:
+        logger.error("Training worker returned HTTP %s", exc.response.status_code)
+        raise HTTPException(502, "The training worker rejected the job.")
+    except httpx.HTTPError:
+        logger.exception("Training worker is unreachable")
+        raise HTTPException(502, "The training worker is unavailable.")
