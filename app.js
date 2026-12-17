@@ -69,7 +69,7 @@ $('#auth-signout').addEventListener('click',()=>{
     toast('Signed out.');
   });
 });
-authClient.auth.onAuthStateChange((_event,session)=>{paintAuthUI(session);if(session){updateDataset();loadSpeakers();if(activeTab==='recordings')renderLibrary()}else{$('#sample-count').textContent='0 samples';$('#profile-status').textContent='Sign in to load cloud samples';['#reader-speaker','#sample-speaker','#tts-speaker'].forEach(id=>$(id).innerHTML='<option value="">Sign in to load speaker profiles</option>');if(activeTab==='recordings')renderLibrary()}});
+authClient.auth.onAuthStateChange((_event,session)=>{paintAuthUI(session);Promise.resolve().then(()=>{if(session){updateDataset();loadSpeakers();if(activeTab==='recordings')renderLibrary()}else{$('#sample-count').textContent='0 samples';$('#profile-status').textContent='Sign in to load cloud samples';['#reader-speaker','#sample-speaker','#tts-speaker'].forEach(id=>$(id).innerHTML='<option value="">Sign in to load speaker profiles</option>');if(currentAudio){currentAudio.pause();currentAudio=null}$('#library-list').innerHTML='<div class="panel"><p class="hint">Sign in to view your private voice samples.</p></div>';$('#audio-result').innerHTML='';$('#tts-output').innerHTML='';if(activeTab==='recordings')renderLibrary()}})});
 refreshAuthUI();
 $('#sample-reader').onclick=()=>$('#reader-text').value='Ẹ káàárọ̀! Orúkọ mi ni Tobbyshmurda. Mo fẹ́ kí Yorùbá wa máa gbé, kí àwọn ìran tó ń bọ̀ sì lè sọ ọ́ dáadáa. Èdè wa jẹ́ ìṣúra wa.';
 $('#speed').oninput=e=>$('#speed-value').textContent=Number(e.target.value).toFixed(2)+'×';
