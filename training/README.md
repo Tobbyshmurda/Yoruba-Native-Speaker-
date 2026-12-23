@@ -56,5 +56,6 @@ The validator checks manifest structure, file presence, speaker identity, consen
 4. Verify transcript accuracy with the speaker, especially Yorùbá tones and diacritics.
 5. Select a model whose licence permits the intended use and deployment.
 6. Train and evaluate one speaker at a time; do not enable public sharing or public inference by default.
+7. Keep each trained model private and accessible only to its authorised speaker account unless separate, explicit permission is given for other uses.
 
 No model architecture, training recipe, or compute budget is committed here. Those depend on a permitted provider, suitable licensed base model, dataset quality, and available GPU capacity.
